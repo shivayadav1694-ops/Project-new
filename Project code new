@@ -1,0 +1,241 @@
+
+#include <HardwareSerial.h>
+#include <TinyGPSPlus.h>
+#include <math.h>
+
+// ============================================================
+//  *** CHANGE THESE VALUES ***
+// ============================================================
+#define MY_PHONE_NUMBER  "918125386272"
+
+const double FENCE_LAT    = 17.385044;
+const double FENCE_LNG    = 78.486671;
+const double FENCE_RADIUS = 50.0;      // meters
+// ============================================================
+
+// GPS on UART2
+HardwareSerial gpsSerial(2);
+#define GPS_RX  16
+#define GPS_TX  17
+
+// GSM on UART1
+HardwareSerial gsmSerial(1);
+#define GSM_RX  4
+#define GSM_TX  13   // Fixed — was GPIO2 which caused boot issues
+
+// A7670C power key
+#define GSM_PWR 5
+
+TinyGPSPlus gps;
+
+enum FenceState { UNKNOWN, INSIDE, OUTSIDE };
+FenceState lastState = UNKNOWN;
+
+double currentLat = 0.0;
+double currentLng = 0.0;
+bool   gpsFix     = false;
+
+// ⚡ REDUCED from 10000 to 3000 — checks every 3 seconds now
+unsigned long lastCheckMs = 0;
+const unsigned long CHECK_INTERVAL = 3000;
+
+// ============================================================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  Serial.println("\n=============================");
+  Serial.println("  GPS Geofence Tracker");
+  Serial.println("  FAST RESPONSE VERSION");
+  Serial.println("=============================");
+  Serial.printf("  Center : %.6f, %.6f\n", FENCE_LAT, FENCE_LNG);
+  Serial.printf("  Radius : %.0f m\n", FENCE_RADIUS);
+  Serial.printf("  Check  : every %lu seconds\n\n", CHECK_INTERVAL/1000);
+
+  // Power on A7670C
+  pinMode(GSM_PWR, OUTPUT);
+  digitalWrite(GSM_PWR, LOW);
+  delay(1500);
+  digitalWrite(GSM_PWR, HIGH);
+  Serial.println("[GSM] Booting module...");
+  delay(5000);
+
+  gpsSerial.begin(9600,   SERIAL_8N1, GPS_RX, GPS_TX);
+  gsmSerial.begin(115200, SERIAL_8N1, GSM_RX, GSM_TX);
+
+  initGSM();
+  Serial.println("[SYSTEM] Ready. Monitoring geofence...\n");
+}
+
+// ============================================================
+void loop() {
+  // Feed GPS parser every loop cycle
+  while (gpsSerial.available()) {
+    gps.encode(gpsSerial.read());
+  }
+
+  // Update coordinates if fix is valid and fresh
+  if (gps.location.isValid() && gps.location.age() < 2000) {
+    currentLat = gps.location.lat();
+    currentLng = gps.location.lng();
+    gpsFix = true;
+  }
+
+  // Check geofence every 3 seconds
+  if (millis() - lastCheckMs > CHECK_INTERVAL) {
+    lastCheckMs = millis();
+    checkGeofence();
+  }
+
+  delay(10);
+}
+
+// ============================================================
+void checkGeofence() {
+  if (!gpsFix) {
+    Serial.println("[GPS] No fix yet — place antenna near window");
+    return;
+  }
+
+  double dist = haversineDistance(
+    currentLat, currentLng,
+    FENCE_LAT,  FENCE_LNG
+  );
+
+  Serial.printf("[GPS] %.6f, %.6f | Distance: %.1f m | State: %s\n",
+    currentLat, currentLng, dist,
+    (dist <= FENCE_RADIUS) ? "INSIDE" : "OUTSIDE"
+  );
+
+  FenceState currentState = (dist <= FENCE_RADIUS) ? INSIDE : OUTSIDE;
+
+  // Only act on state CHANGE
+  if (currentState != lastState) {
+
+    String link = "https://maps.google.com/?q=" +
+                  String(currentLat, 6) + "," +
+                  String(currentLng, 6);
+
+    if (currentState == OUTSIDE) {
+      Serial.println("[ALERT] LEFT boundary! Sending SMS immediately...");
+
+      String msg  = "ALERT: Device LEFT boundary!\n";
+      msg += "Away by: " + String(dist - FENCE_RADIUS, 0) + " m\n";
+      msg += "Location: " + link;
+
+      sendSMS(MY_PHONE_NUMBER, msg);
+    }
+    else if (currentState == INSIDE && lastState != UNKNOWN) {
+      Serial.println("[INFO] Returned inside. Sending SMS...");
+
+      String msg  = "INFO: Device back INSIDE boundary.\n";
+      msg += "Distance from center: " + String(dist, 0) + " m\n";
+      msg += "Location: " + link;
+
+      sendSMS(MY_PHONE_NUMBER, msg);
+    }
+
+    lastState = currentState;
+  }
+}
+
+// ============================================================
+double haversineDistance(double lat1, double lng1,
+                         double lat2, double lng2) {
+  const double R = 6371000.0;
+  double dLat = radians(lat2 - lat1);
+  double dLng = radians(lng2 - lng1);
+  double a = sin(dLat/2) * sin(dLat/2) +
+             cos(radians(lat1)) * cos(radians(lat2)) *
+             sin(dLng/2) * sin(dLng/2);
+  return R * 2 * atan2(sqrt(a), sqrt(1-a));
+}
+
+// ============================================================
+void initGSM() {
+  Serial.println("[GSM] Initializing...");
+  delay(500);                          // ⚡ reduced from 1000
+  sendAT("AT",              1500);     // ⚡ reduced from 2000
+  sendAT("ATE0",            500);      // ⚡ reduced from 1000
+  sendAT("AT+CMGF=1",       500);      // ⚡ reduced from 1000
+  sendAT("AT+CSCS=\"GSM\"", 500);      // ⚡ reduced from 1000
+  sendAT("AT+CSQ",          500);      // ⚡ reduced from 1000
+  sendAT("AT+CREG?",        500);      // ⚡ reduced from 1000
+  Serial.println("[GSM] Init complete.\n");
+}
+
+// ============================================================
+void sendSMS(String number, String message) {
+  Serial.println("[SMS] >>> Sending to: " + number);
+
+  gsmSerial.print("AT+CMGS=\"");
+  gsmSerial.print(number);
+  gsmSerial.println("\"");
+  delay(800);                          // ⚡ reduced from 1500
+
+  // Wait for '>' prompt
+  unsigned long t = millis();
+  bool gotPrompt = false;
+  while (millis() - t < 3000) {       // ⚡ reduced from 5000
+    if (gsmSerial.available()) {
+      char c = gsmSerial.read();
+      if (c == '>') { gotPrompt = true; break; }
+    }
+  }
+
+  if (!gotPrompt) {
+    Serial.println("[SMS] ERROR: No prompt. Retrying once...");
+    gsmSerial.write(27); // ESC
+    delay(500);
+    // Retry once
+    gsmSerial.print("AT+CMGS=\"");
+    gsmSerial.print(number);
+    gsmSerial.println("\"");
+    delay(800);
+    t = millis();
+    while (millis() - t < 3000) {
+      if (gsmSerial.available()) {
+        char c = gsmSerial.read();
+        if (c == '>') { gotPrompt = true; break; }
+      }
+    }
+    if (!gotPrompt) {
+      Serial.println("[SMS] FAILED after retry.");
+      return;
+    }
+  }
+
+  // Send message text
+  gsmSerial.print(message);
+  delay(100);
+  gsmSerial.write(26); // Ctrl+Z
+  delay(2000);         // ⚡ reduced from 6000
+
+  // Read response
+  String resp = "";
+  t = millis();
+  while (millis() - t < 3000) {       // ⚡ reduced from 5000
+    while (gsmSerial.available()) resp += (char)gsmSerial.read();
+  }
+  resp.trim();
+
+  if (resp.indexOf("+CMGS:") >= 0) {
+    Serial.println("[SMS] ✓ Sent successfully!");
+  } else {
+    Serial.println("[SMS] Response: " + resp);
+  }
+}
+
+// ============================================================
+// Fixed typo: was "gsmSerial.println(c md)" — now correct
+// ============================================================
+String sendAT(String cmd, int timeout) {
+  gsmSerial.println(cmd);             // ✅ FIXED — was "c md"
+  String response = "";
+  unsigned long t = millis();
+  while (millis() - t < timeout) {
+    while (gsmSerial.available()) response += (char)gsmSerial.read();
+  }
+  response.trim();
+  Serial.println("[AT] " + cmd + " → " + response);
+  return response;
+}
